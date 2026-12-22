@@ -76,7 +76,24 @@ foreach($line in $lines){
             $observed[$kind][$model]=$true
         }
     } elseif($record -match '^(item|planned) '){throw 'Malformed observation'}
-    elseif($record -match '^cleared \S+ \d+ (Event|Boss) (\S+) '){
+    elseif($route -and $record -like 'CHECK PASS *'){
+        $checks[$record.Split(' ')[2]]=$true
+    } elseif($route -and $record -like 'HELD *'){
+        $held=$record.Substring(5).Split(',')
+        if($route -eq 'no-blue' -and 'RELIC.SAPPHIRE_KEY' -in $held){throw 'Unexpected blue key'}
+    } elseif($route -and $record -eq 'Act4Heart.KeyDoor.EveryoneHasAllKeys=True'){
+        if($route -ne 'all-keys' -or (('RELIC.EMERALD_KEY','RELIC.SAPPHIRE_KEY','RELIC.RUBY_KEY' | Where-Object {$_ -notin $held}))){throw 'Invalid unlock'}
+        $unlocked=$true
+    } elseif($route -and $record -match '^KeyDoor select .*\.DELUSION$'){
+        if($route -ne 'no-blue' -or 'RELIC.EMERALD_KEY' -notin $held -or 'RELIC.RUBY_KEY' -notin $held){throw 'Invalid denial'}
+        $denied=$true
+    } elseif($route -and $record -like 'entered ACT.THE_ENDING ENCOUNTER.CORRUPT_HEART_BOSS *'){
+        if(!$unlocked -or $victory){throw 'Unexpected heart room'}
+        $entered=$true
+    } elseif($route -and $record -like 'HEART BOSS entered *'){
+        if(!$entered -or $record -ne 'HEART BOSS entered ENCOUNTER.CORRUPT_HEART_BOSS allKeys=True'){throw 'Invalid heart entry'}
+        $heart=$true
+    } elseif($record -match '^cleared \S+ \d+ (Event|Boss) (\S+) '){
         $type,$model=$Matches[1],$Matches[2]
         if($type -eq 'Boss'){
             if(!$observed.encounter[$model]){throw "Unobserved boss $model"}
