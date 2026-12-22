@@ -69,7 +69,8 @@ foreach($line in $lines){
             if(!$observed.ContainsKey($kind)){ $observed[$kind]=@{} }
             $observed[$kind][$model]=$true
         }
-    } elseif($record -match '^cleared \S+ \d+ (Event|Boss) (\S+) '){
+    } elseif($record -match '^(item|planned) '){throw 'Malformed observation'}
+    elseif($record -match '^cleared \S+ \d+ (Event|Boss) (\S+) '){
         $type,$model=$Matches[1],$Matches[2]
         if($type -eq 'Boss'){
             if(!$observed.encounter[$model]){throw "Unobserved boss $model"}
@@ -79,7 +80,7 @@ foreach($line in $lines){
         $victory=$true
     } elseif($record -like 'result *'){
         if(!$victory -or $record -notmatch '^result win=True .* foreign=0 unresolved=0 executed=[1-9]\d* missing=\s*$'){throw "Incomplete run for $hero"}
-        if(!$events -or !$bosses -or !$observed.deck -or !$observed.relic -or !$observed.cardOffer){throw "Missing gameplay coverage for $hero"}
+        if(!$events -or !$bosses -or !$observed.relicOffer -or !$observed.deck -or !$observed.relic -or !$observed.cardOffer){throw "Missing gameplay coverage for $hero"}
         $results+=[pscustomobject]@{
             Hero=$hero; Deck=$observed.deck.Count; CardOffers=$observed.cardOffer.Count
             Relics=$observed.relic.Count; RelicOffers=$observed.relicOffer.Count
@@ -88,5 +89,5 @@ foreach($line in $lines){
         $hero=$null
     }
 }
-if($hero -or @($results.Hero|Sort-Object -Unique).Count -lt $MinimumHeroes){ throw 'Insufficient completed runs' }
+if($hero -or !$results.Count -or @($results.Hero|Sort-Object -Unique).Count -lt $MinimumHeroes){ throw 'Insufficient completed runs' }
 $results
