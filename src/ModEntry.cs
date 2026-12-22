@@ -66,6 +66,7 @@ public static partial class ModEntry
 
         Hook(typeof(MegaCrit.Sts2.Core.Nodes.NGame),"StartNewSingleplayerRun",nameof(SoloActs),null,true);
 
+        HookCrossColor();
         // 卡牌
         Hook(typeof(CardPoolModel),"GetUnlockedCards",nameof(Cards));
         Hook(typeof(CardFactory),"FilterForRun",nameof(Cards));
@@ -102,7 +103,7 @@ public static partial class ModEntry
 
         GuardGifts();
         GuardRooms();
-        Log($"v0.3.3 active solo hooks={Installed.Count}");
+        Log($"v0.3.4 active solo hooks={Installed.Count}");
     }
     static bool indexed;
     static void Index()
