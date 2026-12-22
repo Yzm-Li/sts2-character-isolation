@@ -170,5 +170,10 @@ public static partial class ModEntry
     static void Allowed(AbstractModel __instance,ref bool __result){
         if(!__result || Active() is not Scope active)return;
         __result=Fits(active,__instance);
+        // Colorful Philosophers must not remain selectable when every other
+        // source would produce an incomplete common/uncommon/rare set.
+        if(__result && !probing && __instance is MegaCrit.Sts2.Core.Models.Events.ColorfulPhilosophers &&
+           CurrentPlayer() is {} player)
+            __result=OtherPools(player,SourceRule.ThreePerRarity).Any();
     }
 }
