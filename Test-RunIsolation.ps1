@@ -1,7 +1,20 @@
 # Validate a single batch from a local gameplay audit. No game files are read.
-param([Parameter(Mandatory)][string]$Log, [int]$MinimumHeroes=1)
+param([Parameter(Mandatory)][string]$Log, [ValidateRange(1,10000)][int]$MinimumHeroes=1, [string]$Ownership)
 $ErrorActionPreference='Stop'
 $lines=Get-Content -LiteralPath $Log
+# Match model IDs against the registry separately from the audit observer.
+$models=@{}
+$registered=@{}
+if($Ownership){
+    foreach($entry in Import-Csv -LiteralPath $Ownership -Delimiter "`t"){
+        if($entry.class -eq 'model'){ $models.Add($entry.item,$entry.owner) }
+        if($entry.class -eq 'pool' -and $entry.owner -eq $entry.roleOwner -and $entry.owner -ne 'Vanilla'){
+            $registered[$entry.item]+=@($entry.role)
+        }
+        if($entry.class -eq 'error'){ throw 'Incomplete pool registration data' }
+    }
+    if(!$models.Count){throw 'Missing model registry'}
+}
 $roster=@{}
 $expected=0
 $results=@()
@@ -29,6 +42,13 @@ foreach($line in $lines){
         $kind,$model,$source=$Matches[1],$Matches[2],$Matches[3]
         if($source.StartsWith('@') -or ($source -ne 'Vanilla' -and $source -ne $owner -and $source -in $roster.Values)){
             throw "Unexpected source for $model ($source) in $hero"
+        }
+        if($Ownership){
+            $registryOwner=$models[$model] ?? 'Vanilla'
+            if($registryOwner -ne $source){ throw "Registry mismatch for $model in $hero" }
+            if($source -eq $owner -and $registered[$model] -and $hero -notin $registered[$model]){
+                throw "Model registered to another character in the same pack: $model"
+            }
         }
         $checked++
         if($record.StartsWith('item ')){
