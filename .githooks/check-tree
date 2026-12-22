@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+# Inspect Git objects, including files staged with --force. Never print matching lines.
+tree=$1
+files=$(git -c core.quotePath=false ls-tree -r --name-only "$tree")
+allowed='^(src/([[:alnum:]_-]+/)*[[:alnum:]_-]+[.]cs|Test-[[:alnum:]_-]+[.]ps1|Sts2CharacterIsolation[.](csproj|json)|README[.]md|工坊简介[.]txt|[.]git(ignore|attributes)|[.]githooks/(check-tree|pre-commit|pre-push))$'
+if printf '%s\n' "$files" | grep -Ev "$allowed" >/dev/null; then
+    echo 'Privacy check: unexpected file. Review git ls-files and the project allowlist.' >&2
+    exit 1
+fi
+# Reject binary data, symlinks and submodules even if renamed as source.
+entries=$(git ls-tree -r "$tree")
+if printf '%s\n' "$entries" | grep -Ev '^100(644|755) blob ' >/dev/null; then exit 1; fi
+text=$(git grep -Il -e '' "$tree" -- | wc -l)
+count=$(printf '%s\n' "$files" | wc -l)
+if [ "$text" -ne "$count" ]; then
+    echo 'Privacy check: binary or empty file.' >&2
+    exit 1
+fi
+paths='(^|[^[:alnum:]])[[:alpha:]]:[/\\]|/(home|users|sdcard|storage/emulated)/|[[:alnum:]_.+-]+@[[:alnum:].-]+[.][[:alpha:]]{2,}|([0-9]{1,3}[.]){3}[0-9]{1,3}|(^|[^[:alnum:]])[0-9]{11,}([^[:alnum:]]|$)'
+secrets='(password|api[_-]?key|secret|access[_-]?token|serial(no|number)?)[[:space:]"'\'']*[:=][[:space:]"'\'']*[^[:space:]]+|github_pat_[[:alnum:]_]+|gh[pousr]_[[:alnum:]]{12,}|BEGIN [A-Z ]*PRIVATE KEY'
+if git grep -ilE -e "$paths" -e "$secrets" "$tree" --; then
+    echo 'Privacy check: review personal paths, identifiers or private values in the listed files.' >&2
+    exit 1
+else
+    status=$?
+    [ "$status" -eq 1 ] || exit "$status"
+fi
+if [ "$(git cat-file -t "$tree")" = commit ]; then
+    message=$(git log -1 --format=%B "$tree")
+    if printf '%s\n' "$message" | grep -iE -e "$paths" -e "$secrets" >/dev/null; then
+        echo 'Privacy check: review commit message.' >&2
+        exit 1
+    fi
+fi

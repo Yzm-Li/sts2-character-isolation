@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Sts2CharacterIsolation</AssemblyName>
+    <TargetFramework>netcoreapp9.0</TargetFramework>
+    <GameLibDir Condition="'$(GameLibDir)' == ''">$(MSBuildProjectDirectory)/lib</GameLibDir>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <DebugType>none</DebugType>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+    <Reference Include="GodotSharp"><HintPath>$(GameLibDir)/GodotSharp.dll</HintPath></Reference>
+    <Reference Include="0Harmony"><HintPath>$(GameLibDir)/0Harmony.dll</HintPath></Reference>
+    <Reference Include="sts2"><HintPath>$(GameLibDir)/sts2.dll</HintPath></Reference>
+
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="Sts2CharacterIsolation.json" CopyToOutputDirectory="Always" />
+  </ItemGroup>
+</Project>

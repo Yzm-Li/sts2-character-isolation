@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+while read -r local_ref tip remote_ref old; do
+    case "$tip" in *[!0]*) ;; *) continue;; esac
+    root=$(git rev-list --max-parents=0 "$tip")
+    expected=$(git config --local --get privacy.publicRoot || true)
+    if [ -n "$expected" ] && [ "$root" != "$expected" ]; then
+        echo 'Privacy check: local-only history cannot be published.' >&2
+        exit 1
+    fi
+    if git merge-base --is-ancestor "$old" "$tip" 2>/dev/null; then
+        range="$old..$tip"
+    else
+        range=$tip
+    fi
+    commits=$(git rev-list "$range")
+    for commit in $commits; do
+        sh .githooks/check-tree "$commit"
+    done
+done

@@ -1,0 +1,17 @@
+{
+  "id": "Sts2CharacterIsolation",
+  "name": "角色内容隔离（单人）",
+  "author": "Yzm-Li",
+  "description": "单人局保留原版、当前角色可用内容和无角色模组注入，按模组 ID 与角色归属过滤其他角色的卡牌、遗物、药水、事件、敌人、Boss 和专属章节。本模组由 GPT6.3 Astra 和 DeepSeek 4.1 Flash 共同完成。",
+  "version": "0.3.3",
+  "min_game_version": "0.115.0",
+  "has_pck": false,
+  "has_dll": true,
+  "dependencies": [
+    {
+      "id": "STS2-RitsuLib",
+      "min_version": "0.6.23"
+    }
+  ],
+  "affects_gameplay": true
+}
