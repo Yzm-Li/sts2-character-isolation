@@ -6,7 +6,21 @@ $lines=Get-Content -LiteralPath $Log
 $models=@{}
 $registered=@{}
 if($Ownership){
-    foreach($entry in Import-Csv -LiteralPath $Ownership -Delimiter "`t"){
+    $table=Import-Csv -LiteralPath $Ownership -Delimiter "`t"
+    $assemblies=@{}
+    foreach($entry in $table){
+        if($entry.class -eq 'assembly'){ $assemblies[$entry.assembly]+=@($entry.roleOwner) }
+    }
+    function Resolve-Owner([string]$value){
+        if(!$value.StartsWith('@')){return $value}
+        $name=$value.Substring(1).Split(',')[0]
+        $names=@($assemblies[$name]|Sort-Object -Unique)
+        if($names.Count -eq 1 -and $names[0]){return $names[0]}
+        return $value
+    }
+    foreach($entry in $table){
+        $entry.owner=Resolve-Owner $entry.owner
+        $entry.roleOwner=Resolve-Owner $entry.roleOwner
         if($entry.class -eq 'model'){ $models.Add($entry.item,$entry.owner) }
         if($entry.class -eq 'pool' -and $entry.owner -eq $entry.roleOwner -and $entry.owner -ne 'Vanilla'){
             $registered[$entry.item]+=@($entry.role)
