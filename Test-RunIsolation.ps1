@@ -33,13 +33,15 @@ $roster=@{}
 $expected=0
 $results=@()
 $hero=$null
+$number=0
 foreach($line in $lines){
+    $number++
     if($line -match '^\S+\s+0 ready (\d+)$'){ $expected=[int]$Matches[1]; continue }
     if($line -match '^\S+\s+0 roster (\S+) (\S+)$'){
         $roster.Add($Matches[1],$Matches[2])
         continue
     }
-    if($line -match ' (FOREIGN|UNRESOLVED|interrupted|STOP|abandoned|map-read) '){ throw "Audit failed at $line" }
+    if($line -match ' (FOREIGN|UNRESOLVED|REVIEW|interrupted|STOP|abandoned|map-read|CHECK FAIL|CHECK error|incomplete)( |$)'){ throw "Audit failed at line $number" }
     if($line -notmatch '^\S+ (CHARACTER\.\S+) \S+ \d+ (.+)$'){ continue }
     $id,$record=$Matches[1],$Matches[2]
     if($record -match '^begin (\S+) '){
@@ -49,6 +51,10 @@ foreach($line in $lines){
         $observed=@{}
         $events=$bosses=$checked=0
         $victory=$false
+        $route=if($record -match ' scenario=(all-keys|no-blue)$'){$Matches[1]}else{''}
+        $held=@()
+        $unlocked=$entered=$heart=$denied=$false
+        $checks=@{}
         continue
     }
     if(!$hero -or $id -ne $hero){throw "Unexpected character $id"}
@@ -77,8 +83,22 @@ foreach($line in $lines){
             $bosses++
         } elseif($observed.event -and $observed.event[$model]){ $events++ }
     } elseif($record -eq 'OnEnded victory=True' -or $record -like 'OnEnded victory=True *'){
+        if($route -and !($heart -or $denied)){throw 'Missing route evidence'}
         $victory=$true
+    } elseif($record -like 'complete *'){
+        if(!$route -or !$victory -or $record -notmatch '^complete win=True .* issues=0 executed=[1-9]\d* keysOk=(True|False) heart=(True|False) door=(True|False)$'){throw 'Incomplete route'}
+        if($Matches[1] -ne "$unlocked" -or $Matches[2] -ne "$heart" -or ($denied -and $Matches[3] -ne 'True')){throw 'Inconsistent route'}
+        if($heart -and (!$observed.encounter -or !$observed.encounter['ENCOUNTER.CORRUPT_HEART_BOSS'])){throw 'Missing heart observation'}
+        if(!$observed.deck -or !$observed.relic -or !$observed.cardOffer -or !$observed.relicOffer){throw 'Missing rewards'}
+        if($owner -ne 'Vanilla' -and @($roster.Values | Where-Object {$_ -eq $owner}).Count -gt 1){
+            foreach($test in 'sibling-pool','own-pool','add-card','grant-relic','mixed-rewards','combat-generated'){
+                if(!$checks[$test]){throw "Missing sibling check $test"}
+            }
+        }
+        $results+=[pscustomobject]@{Hero=$hero; Route=$route; Heart=$heart; Denied=$denied; Checks=$checked; Challenges=$checks.Count}
+        $hero=$null
     } elseif($record -like 'result *'){
+        if($route){throw 'Missing route summary'}
         if(!$victory -or $record -notmatch '^result win=True .* foreign=0 unresolved=0 executed=[1-9]\d* missing=\s*$'){throw "Incomplete run for $hero"}
         if(!$events -or !$bosses -or !$observed.relicOffer -or !$observed.deck -or !$observed.relic -or !$observed.cardOffer){throw "Missing gameplay coverage for $hero"}
         $results+=[pscustomobject]@{
