@@ -55,3 +55,15 @@ pwsh -NoProfile -File ./Test-Policy.ps1
 ```
 
 Test-Hooks 比较可加载类型的声明和顺序，未运行游戏。Test-Policy 使用模拟内容池，无需游戏日志。安装时仅取 bin/Release/netcoreapp9.0 下的 Sts2CharacterIsolation.dll 和 Sts2CharacterIsolation.json。
+
+### 实战日志复核
+
+如果已用独立测试器导出单人实战日志和模型注册表，可在本地运行以下命令。普通游戏日志不包含这些记录。测试器、日志与角色名单均不随模组分发。
+
+```powershell
+pwsh -NoProfile -File ./Test-RunIsolation.ps1 -Log ./audit.log -Ownership ./ownership.tsv -MinimumHeroes 2
+```
+
+脚本读取同一批次的 ready、roster 和各角色的 begin、planned、item、cleared、OnEnded、result 记录。注册表为制表符分隔文件，使用 class、role、roleOwner、item、owner、assembly 列。省略 Ownership 时仅检查跨模组来源和流程证据。
+
+Deck 和 Relics 统计实际持有过的不同模型，CardOffers 和 RelicOffers 统计奖励候选。Events 与 Bosses 仅统计有实际进入及完成记录的房间。Checks 包含计划中的候选和重复观察，不能解读为独立物品数量。通过检查并不保证其他随机路线或自定义发放接口同样适用。
