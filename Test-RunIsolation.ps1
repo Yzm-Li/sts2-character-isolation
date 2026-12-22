@@ -1,0 +1,58 @@
+# Validate a single batch from a local gameplay audit. No game files are read.
+param([Parameter(Mandatory)][string]$Log, [int]$MinimumHeroes=1)
+$ErrorActionPreference='Stop'
+$lines=Get-Content -LiteralPath $Log
+$roster=@{}
+$expected=0
+$results=@()
+$hero=$null
+foreach($line in $lines){
+    if($line -match '^\S+\s+0 ready (\d+)$'){ $expected=[int]$Matches[1]; continue }
+    if($line -match '^\S+\s+0 roster (\S+) (\S+)$'){
+        $roster.Add($Matches[1],$Matches[2])
+        continue
+    }
+    if($line -match ' (FOREIGN|UNRESOLVED|interrupted|STOP|abandoned|map-read) '){ throw "Audit failed at $line" }
+    if($line -notmatch '^\S+ (CHARACTER\.\S+) \S+ \d+ (.+)$'){ continue }
+    $id,$record=$Matches[1],$Matches[2]
+    if($record -match '^begin (\S+) '){
+        if($hero -or !$expected -or $roster.Count -ne $expected -or $roster[$id] -ne $Matches[1]){ throw 'Missing roster or unfinished run' }
+        $hero=$id
+        $owner=$roster[$hero]
+        $observed=@{}
+        $events=$bosses=$checked=0
+        $victory=$false
+        continue
+    }
+    if(!$hero -or $id -ne $hero){throw "Unexpected character $id"}
+    if($record -match '^(?:item |planned \S+ )(\S+) (\S+) (\S+)$'){
+        $kind,$model,$source=$Matches[1],$Matches[2],$Matches[3]
+        if($source.StartsWith('@') -or ($source -ne 'Vanilla' -and $source -ne $owner -and $source -in $roster.Values)){
+            throw "Unexpected source for $model ($source) in $hero"
+        }
+        $checked++
+        if($record.StartsWith('item ')){
+            if(!$observed.ContainsKey($kind)){ $observed[$kind]=@{} }
+            $observed[$kind][$model]=$true
+        }
+    } elseif($record -match '^cleared \S+ \d+ (Event|Boss) (\S+) '){
+        $type,$model=$Matches[1],$Matches[2]
+        if($type -eq 'Boss'){
+            if(!$observed.encounter[$model]){throw "Unobserved boss $model"}
+            $bosses++
+        } elseif($observed.event -and $observed.event[$model]){ $events++ }
+    } elseif($record -eq 'OnEnded victory=True' -or $record -like 'OnEnded victory=True *'){
+        $victory=$true
+    } elseif($record -like 'result *'){
+        if(!$victory -or $record -notmatch '^result win=True .* foreign=0 unresolved=0 executed=[1-9]\d* missing=\s*$'){throw "Incomplete run for $hero"}
+        if(!$events -or !$bosses -or !$observed.deck -or !$observed.relic -or !$observed.cardOffer){throw "Missing gameplay coverage for $hero"}
+        $results+=[pscustomobject]@{
+            Hero=$hero; Deck=$observed.deck.Count; CardOffers=$observed.cardOffer.Count
+            Relics=$observed.relic.Count; RelicOffers=$observed.relicOffer.Count
+            Events=$events; Bosses=$bosses; Checks=$checked
+        }
+        $hero=$null
+    }
+}
+if($hero -or @($results.Hero|Sort-Object -Unique).Count -lt $MinimumHeroes){ throw 'Insufficient completed runs' }
+$results
