@@ -20,10 +20,10 @@ for($i=0;$i -lt $targets.Count;$i++){
     if($sources.Count -ne 1 -or $sources[0].operand.Name -ne $getter){throw 'Cross-color source call changed'}
 }
 foreach($pair in @(
-    @('Models.Relics.Kaleidoscope','AfterObtained',1)
-    @('Models.Events.ColorfulPhilosophers','OfferRewards',3)
-    @('Models.Relics.SeaGlass','AfterObtained',3)
-    @('Entities.Merchant.BlitzMerchantPrismaticCardRewardEntry','OnTrySelect',1)
+    ,@('Models.Relics.Kaleidoscope','AfterObtained',1)
+    ,@('Models.Events.ColorfulPhilosophers','OfferRewards',3)
+    ,@('Models.Relics.SeaGlass','AfterObtained',3)
+    ,@('Entities.Merchant.BlitzMerchantPrismaticCardRewardEntry','OnTrySelect',1)
 )){
     $type=$game.GetType($root+$pair[0],$true)
     $machine=$type.GetNestedTypes(36)|Where-Object Name -like "<$($pair[1])>*"
