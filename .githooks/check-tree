@@ -3,7 +3,7 @@ set -eu
 # Inspect Git objects, including files staged with --force. Never print matching lines.
 tree=$1
 files=$(git -c core.quotePath=false ls-tree -r --name-only "$tree")
-allowed='^(src/([[:alnum:]_-]+/)*[[:alnum:]_-]+[.]cs|Test-[[:alnum:]_-]+[.]ps1|Sts2CharacterIsolation[.](csproj|json)|README[.]md|工坊简介[.]txt|[.]git(ignore|attributes)|[.]githooks/(check-tree|pre-commit|pre-push))$'
+allowed='^(src/([[:alnum:]_-]+/)*[[:alnum:]_-]+[.]cs|Test-[[:alnum:]_-]+[.]ps1|Sts2CharacterIsolation[.](csproj|json)|LICENSE|README[.]md|工坊简介[.]txt|[.]git(ignore|attributes)|[.]githooks/(check-tree|pre-commit|pre-push))$'
 if printf '%s\n' "$files" | grep -Ev "$allowed" >/dev/null; then
     echo 'Privacy check: unexpected file. Review git ls-files and the project allowlist.' >&2
     exit 1
