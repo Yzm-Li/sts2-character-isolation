@@ -6,6 +6,12 @@
 !/Sts2CharacterIsolation.csproj
 !/Sts2CharacterIsolation.json
 !/Test-*.ps1
+!/tests/
+/tests/*
+!/tests/P1Regression/
+/tests/P1Regression/*
+!/tests/P1Regression/P1Regression.csproj
+!/tests/P1Regression/Program.cs
 *.dll
 *.log
 *.zip

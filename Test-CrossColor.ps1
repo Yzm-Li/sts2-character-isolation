@@ -20,7 +20,7 @@ for($i=0;$i -lt $targets.Count;$i++){
     if($sources.Count -ne 1 -or $sources[0].operand.Name -ne $getter){throw 'Cross-color source call changed'}
 }
 foreach($pair in @(
-    ,@('Models.Relics.Kaleidoscope','AfterObtained',1)
+    ,@('Models.Relics.Kaleidoscope','AfterObtained',2)
     ,@('Models.Events.ColorfulPhilosophers','OfferRewards',3)
     ,@('Models.Relics.SeaGlass','AfterObtained',3)
     ,@('Entities.Merchant.BlitzMerchantPrismaticCardRewardEntry','OnTrySelect',1)
@@ -31,11 +31,11 @@ foreach($pair in @(
     $ops=[HarmonyLib.PatchProcessor]::GetOriginalInstructions($body)
     $sites=@($ops|Where-Object {
         $_.operand -is [Reflection.MethodBase] -and $_.operand.DeclaringType.FullName -eq ($root+'Runs.CardCreationOptions') -and
-        ($_.opcode.Name -eq 'newobj' -or ($_.opcode.Name -eq 'call' -and $_.operand.Name -eq 'ForNonCombatWithUniformOdds'))
+        ($_.opcode.Name -eq 'newobj' -or ($_.opcode.Name -eq 'call' -and $_.operand.Name -in 'ForNonCombatWithUniformOdds','ForNonCombatWithDefaultOdds'))
     })
     if($sites.Count -ne $pair[2]){throw "Reward construction changed in $($pair[0])"}
 }
-'PASS four source selections and eight reward construction sites'
+'PASS four source selections and nine reward construction sites (including reroll)'
 if($Log){
     $lines=Get-Content -LiteralPath $Log
     if($lines -match '^(FAIL|STOP)' -or $lines[-1] -ne 'finished'){throw 'Incomplete device run'}

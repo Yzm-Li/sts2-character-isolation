@@ -36,16 +36,21 @@ public static partial class ModEntry
     {
         if(tested)return;
         try{
+            long started=Diagnostics ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             Index();
             var all=ModelDb.All.ToArray();
             var chars=ModelDb.AllCharacters.ToArray();
             if(chars.Length==0)return;
             CharacterOwners.Clear();
             foreach(var c in chars.Concat(all.OfType<CharacterModel>())){var id=Owner(c);if(id!="Vanilla")CharacterOwners.Add(id);}
-            Log($"character mods={CharacterOwners.Count} ids={string.Join(",",CharacterOwners.OrderBy(x=>x))}");
-            BuildMembership(chars,all);
+            if(Diagnostics)Log($"character mods={CharacterOwners.Count} ids={string.Join(",",CharacterOwners.OrderBy(x=>x))}");
+            var content=all.Where(m=>m.GetType().Assembly!=typeof(AbstractModel).Assembly && IsContent(m))
+                .ToLookup(Owner,StringComparer.OrdinalIgnoreCase);
+            BuildMembership(chars,content);
             Discover(all.Select(m=>m.GetType()).Concat(ModelDb.AllAbstractModelSubtypes));
+            PublishOwnershipRules(content);
             Log($"indexed characters={chars.Length} assemblies={Owners.Count} hooks={Installed.Count}");
+            if(Diagnostics)Log($"DEBUG index+discovery elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F2}");
             tested=true;
             foreach(var a in all.Select(m=>m.GetType().Assembly).Distinct())
                 if(a!=typeof(AbstractModel).Assembly && !Owners.ContainsKey(a))Log($"unknown assembly {a.GetName().Name}");
@@ -91,9 +96,11 @@ public static partial class ModEntry
                 bool Expected(AbstractModel m) => !roleMods.Contains(Owner(m)) ||
                     (StringComparer.OrdinalIgnoreCase.Equals(probeOwner,Owner(m)) && InGroup(m));
                 var registered=ModelDb.Acts.Where(x=>x.Index>=0).ToArray();
-                var selected=FilterActs(For(c), registered);
-                var expectedIds=registered.Where(Expected).Select(x=>x.Id);
-                if(!selected.Select(x=>x.Id).SequenceEqual(expectedIds)){errors++;Log($"ACT mismatch {c.Id}");}
+                var selected=FilterActs(For(c),registered,u);
+                var expectedIds=registered.Where(Expected).Select(x=>x.Id).ToArray();
+                if(selected==null ? expectedIds.Length!=0 : !selected.Select(x=>x.Id).SequenceEqual(expectedIds)){
+                    errors++;Log($"ACT mismatch {c.Id}");
+                }
                 var results=new List<string>();
                 foreach(var group in tests.GroupBy(t=>t.kind)){
                     int kept=0,removed=0,bad=0,miss=0;

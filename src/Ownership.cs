@@ -9,18 +9,50 @@ public static partial class ModEntry
 {
     // Use the canonical model type for both templates and their mutable copies.
     // The full index is built once, outside of gameplay. Never scan assemblies per draw.
-    private readonly record struct Scope(string Mod, Type Hero);
+    private readonly record struct Scope(string Mod, Type Hero)
+    {
+        internal DecisionIndex? Index {get;init;}
+        internal bool[]? Decisions {get;init;}
+    }
     static Scope For(CharacterModel c) => new(Owner(c), c.GetType());
     static readonly Dictionary<Type,HashSet<Type>> Members = new();
+
+    // Only immutable ownership facts are indexed. Eligibility still depends on the current
+    // hero, and game-specific unlock, rarity and event checks stay at their call sites.
+    readonly record struct OwnershipRule(string? RequiredMod,HashSet<Type>? Heroes)
+    {
+        internal bool Allows(Scope current) =>
+            (RequiredMod==null || StringComparer.OrdinalIgnoreCase.Equals(RequiredMod,current.Mod)) &&
+            (Heroes==null || Heroes.Contains(current.Hero));
+    }
+    static volatile DecisionIndex? decisions;
+
+    static OwnershipRule RuleFor(Type type,string source)
+    {
+        Members.TryGetValue(type,out var heroes);
+        return new(RequiredOwner(source),heroes);
+    }
+
+    static void PublishOwnershipRules(ILookup<string,AbstractModel> content)
+    {
+        var rules=new Dictionary<Type,OwnershipRule>();
+        foreach(var group in content){
+            foreach(var model in group){
+                var type=model.GetType();
+                rules[type]=RuleFor(type,Owner(model));
+            }
+        }
+        decisions=new DecisionIndex(rules);
+    }
 
     static bool Fits(Scope current, AbstractModel model)
     {
         if(model==null)return false;
-        // BuildMembership never assigns vanilla types to a mod character.
-        if(model.GetType().Assembly==typeof(AbstractModel).Assembly)return true;
-        var source=Owner(model);
-        if(!IsAllowed(current.Mod,source))return false;
-        return !Members.TryGetValue(model.GetType(),out var heroes) || heroes.Contains(current.Hero);
+        var type=model.GetType();
+        if(type.Assembly==typeof(AbstractModel).Assembly)return true;
+        if(decisions?.Lookup(type,current) is bool allowed)return allowed;
+        // Registration-time calls and late/injected types follow the original lookup path.
+        return RuleFor(type,Owner(model)).Allows(current);
     }
 
     static IEnumerable<string> Branches(Type t)
@@ -37,7 +69,7 @@ public static partial class ModEntry
     static bool IsContent(AbstractModel m) => m is CardModel or RelicModel or PotionModel or
         EventModel or EncounterModel or ActModel or MonsterModel;
 
-    static void BuildMembership(CharacterModel[] chars,AbstractModel[] all)
+    static void BuildMembership(CharacterModel[] chars,ILookup<string,AbstractModel> contentByOwner)
     {
         Members.Clear();
         foreach(var group in chars.GroupBy(Owner,StringComparer.OrdinalIgnoreCase)){
@@ -76,22 +108,20 @@ public static partial class ModEntry
             // Only a distinct namespace subtree with unambiguous registration evidence
             // can extend a claim to an event, token, encounter or other unpooled type.
             // Never infer ownership from a translated title or substring of the ID.
-            var content=all.Where(m=>IsContent(m) && string.Equals(Owner(m),group.Key,StringComparison.OrdinalIgnoreCase)).ToArray();
-            int inferred=0;
-            foreach(var m in content){
-                var type=m.GetType();
-                if(direct.ContainsKey(type))continue;
-                foreach(var path in Branches(type)){
-                    if(!branches.TryGetValue(path,out var users))continue;
-                    if(users.Count==1){Members[type]=users; inferred++;}
-                    break;
+            var stats=Diagnostics ? new MembershipStats(roster) : null;
+            foreach(var model in contentByOwner[group.Key]){
+                var type=model.GetType();
+                bool registered=direct.TryGetValue(type,out var users);
+                if(!registered){
+                    foreach(var path in Branches(type)){
+                        if(!branches.TryGetValue(path,out var evidence))continue;
+                        if(evidence.Count==1)Members[type]=users=evidence;
+                        break;
+                    }
                 }
+                stats?.Record(model,registered,users);
             }
-            Log($"ownership {group.Key} roles={roster.Length} total={content.Length} registered={content.Count(m=>direct.ContainsKey(m.GetType()))} shared={content.Count(m=>direct.TryGetValue(m.GetType(),out var set)&&set.Count>1)} inferred={inferred} unassigned={content.Count(m=>!Members.ContainsKey(m.GetType()))}");
-            foreach(var c in roster){
-                int Count<T>()=>content.Count(m=>m is T && Members.TryGetValue(m.GetType(),out var users) && users.Count==1 && users.Contains(c.GetType()));
-                Log($"exclusive {c.Id} cards={Count<CardModel>()} relics={Count<RelicModel>()} potions={Count<PotionModel>()} events={Count<EventModel>()} encounters={Count<EncounterModel>()}");
-            }
+            stats?.Report(group.Key,roster);
         }
     }
 }

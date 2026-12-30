@@ -24,16 +24,6 @@ public static partial class ModEntry
     // the whole reward, without consuming the game's RNG.
     enum SourceRule { OneCard, ThreeCards, ThreePerRarity, FivePerRarity }
 
-    static IEnumerable<MethodBase> CrossColorTargets()
-    {
-        var pickup = AccessTools.DeclaredMethod(typeof(Kaleidoscope), nameof(Kaleidoscope.AfterObtained));
-        var machine = pickup.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
-        yield return machine == null ? pickup : AccessTools.DeclaredMethod(machine, "MoveNext");
-        yield return AccessTools.DeclaredMethod(typeof(ColorfulPhilosophers), "GenerateInitialOptions");
-        yield return AccessTools.DeclaredMethod(typeof(Orobas), "GenerateInitialOptions");
-        yield return AccessTools.Constructor(typeof(BlitzMerchantPrismaticCardRewardEntry), new[]{typeof(Player)});
-    }
-
     static MethodInfo RewardBody(Type type, string method)
     {
         var target = AccessTools.DeclaredMethod(type, method);
@@ -43,6 +33,8 @@ public static partial class ModEntry
 
     static void HookCrossColor()
     {
+        GuardFinalRolls();
+        GuardKaleidoscopeReroll();
         Hook(typeof(Kaleidoscope),"IsAllowedAtNeow",nameof(CheckKaleidoscope),new[]{typeof(Player)});
         foreach(var (type,method) in new[]{
             (typeof(Kaleidoscope),"AfterObtained"), (typeof(ColorfulPhilosophers),"GenerateInitialOptions"),
@@ -50,7 +42,9 @@ public static partial class ModEntry
         {
             try {
                 MethodBase target=method==".ctor" ? AccessTools.Constructor(type,new[]{typeof(Player)})! : RewardBody(type,method);
-                Patch.Value.Patch(target, transpiler: new HarmonyMethod(typeof(ModEntry), nameof(FilterRewardSources)) {priority=Priority.Last});
+                // Append to the produced sequence, not between Player.UnlockState and the getter.
+                // Hora can still replace the original pair when Harmony reapplies its transpilers.
+                Patch.Value.Patch(target, transpiler: new HarmonyMethod(typeof(ModEntry), nameof(FilterRewardSources)) {priority=Priority.First});
             } catch(Exception e){Log($"FAILED cross-color {type.Name} {e.Message}");}
         }
         foreach(var (type,method) in new[]{
@@ -64,52 +58,85 @@ public static partial class ModEntry
 
     // Constrain only options allocated by the four effects. A vanilla pool
     // can contain mod injections. Preserve each original rarity predicate.
-    static IEnumerable<CodeInstruction> FilterRewardCards(IEnumerable<CodeInstruction> instructions)
+    static IEnumerable<CodeInstruction> FilterRewardCards(IEnumerable<CodeInstruction> instructions,MethodBase __originalMethod)
     {
-        var filter = AccessTools.DeclaredMethod(typeof(ModEntry), nameof(VanillaReward));
-        int sites = 0;
-        foreach(var op in instructions){
-            yield return op;
-            if(op.operand is not MethodBase method || method.DeclaringType != typeof(CardCreationOptions))continue;
-            if(op.opcode != OpCodes.Newobj && !(op.opcode == OpCodes.Call && method.IsStatic &&
-                (method.Name == nameof(CardCreationOptions.ForNonCombatWithUniformOdds) ||
-                 method.Name == nameof(CardCreationOptions.ForNonCombatWithDefaultOdds))))continue;
-            sites++;
-            yield return new CodeInstruction(OpCodes.Call, filter);
-        }
-        if(sites == 0)throw new InvalidOperationException("Missing reward creation options");
+        var code=instructions.ToList();
+        var filter=AccessTools.DeclaredMethod(typeof(ModEntry),nameof(VanillaReward));
+        var rerollTag=AccessTools.DeclaredMethod(typeof(ModEntry),nameof(TagKaleidoscopeReroll));
+        if(code.Any(op=>op.Calls(filter)||op.Calls(rerollTag)))return code;
+        var owner=RewardOwner(__originalMethod)?.Name;
+        int expected=owner==nameof(Kaleidoscope) ? 2 : owner is nameof(SeaGlass) or nameof(ColorfulPhilosophers) ? 3 : 1;
+        var sites=code.FindAll(op=>op.operand is MethodBase method && method.DeclaringType==filter.ReturnType &&
+            (op.opcode==OpCodes.Newobj || (op.opcode==OpCodes.Call && method.IsStatic &&
+                (method.Name==nameof(CardCreationOptions.ForNonCombatWithUniformOdds) ||
+                 method.Name==nameof(CardCreationOptions.ForNonCombatWithDefaultOdds)))));
+        if(sites.Count!=expected)return RewardIlMismatch(__originalMethod,"options",code);
+        var reroll=owner==nameof(Kaleidoscope) ? sites.Where(op=>op.operand is MethodInfo m &&
+            m.Name==nameof(CardCreationOptions.ForNonCombatWithDefaultOdds)).ToArray() : [];
+        if(owner==nameof(Kaleidoscope) && reroll.Length!=1)return RewardIlMismatch(__originalMethod,"reroll options",code);
+        var matched=sites.ToHashSet();
+        return WidenBranches(code.SelectMany(op=>matched.Contains(op) ?
+            new[]{op,new CodeInstruction(OpCodes.Call,reroll.Length==1 && op==reroll[0] ? rerollTag : filter)} : new[]{op}));
     }
+
+    static Type? RewardOwner(MethodBase body) => body.Name=="MoveNext" ? body.DeclaringType?.DeclaringType : body.DeclaringType;
 
     static CardCreationOptions VanillaReward(CardCreationOptions options)
     {
         if(probing || Active() == null)return options;
+        if(!RewardIlState.FinalCandidatesReady)throw new InvalidOperationException("Cross-color reward unavailable: final candidate guard is not installed");
         var match = options.CardPoolFilter;
-        return options.WithFilter(card => card.GetType().Assembly == typeof(CardModel).Assembly &&
-            (match == null || match(card)));
+        Func<CardModel,bool> required=card=>card.GetType().Assembly==typeof(CardModel).Assembly &&
+            (match==null || match(card));
+        CrossFilters.AddOrUpdate(options,required);
+        return options.WithFilter(required);
     }
 
     // Leave UnlockState, character selection and Kaleidoscope's unlock count
     // untouched. Keep the original getter call for other mods' transpilers.
     static IEnumerable<CodeInstruction> FilterRewardSources(IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
     {
-        var pools = AccessTools.PropertyGetter(typeof(UnlockState), nameof(UnlockState.CharacterCardPools));
-        var heroes = AccessTools.PropertyGetter(typeof(UnlockState), nameof(UnlockState.Characters));
-        var owner=__originalMethod.DeclaringType;
-        var rule=owner==typeof(ColorfulPhilosophers) ? SourceRule.ThreePerRarity :
-            owner==typeof(Orobas) ? SourceRule.FivePerRarity :
-            owner==typeof(BlitzMerchantPrismaticCardRewardEntry) ? SourceRule.ThreeCards :
-            SourceRule.OneCard;
-        int sites = 0;
-        foreach(var op in instructions){
-            yield return op;
-            Type? type = op.Calls(pools) ? typeof(CardPoolModel) : op.Calls(heroes) ? typeof(CharacterModel) : null;
-            if(type == null) continue;
-            sites++;
-            var filter = AccessTools.DeclaredMethod(typeof(ModEntry), nameof(VanillaSources)).MakeGenericMethod(type);
-            yield return new CodeInstruction(OpCodes.Ldc_I4,(int)rule);
-            yield return new CodeInstruction(OpCodes.Call, filter);
+        var code=instructions.ToList();
+        var owner=RewardOwner(__originalMethod);
+        var unlock=owner?.Assembly.GetType("MegaCrit.Sts2.Core.Unlocks.UnlockState");
+        var player=owner?.Assembly.GetType("MegaCrit.Sts2.Core.Entities.Players.Player");
+        if(unlock==null || player==null)return RewardIlMismatch(__originalMethod,"source owner",code);
+        var pools=AccessTools.PropertyGetter(unlock,nameof(UnlockState.CharacterCardPools));
+        var heroes=AccessTools.PropertyGetter(unlock,nameof(UnlockState.Characters));
+        var filter=AccessTools.DeclaredMethod(typeof(ModEntry),nameof(VanillaSources));
+        if(code.Any(op=>op.operand is MethodInfo m && m.IsGenericMethod && m.GetGenericMethodDefinition()==filter))return code;
+        var rule=owner?.Name switch {
+            nameof(ColorfulPhilosophers)=>SourceRule.ThreePerRarity,
+            nameof(Orobas)=>SourceRule.FivePerRarity,
+            nameof(BlitzMerchantPrismaticCardRewardEntry)=>SourceRule.ThreeCards,
+            _=>SourceRule.OneCard
+        };
+        int index=-1;
+        Type? type=null;
+        for(int i=0;i<code.Count;i++){
+            var op=code[i];
+            var producer=op.operand as MethodInfo;
+            var source=producer!=null && (op.Calls(pools) || op.Calls(heroes) ||
+                IsHoraSource(op,producer,player,pools.ReturnType,heroes.ReturnType)) ? producer.ReturnType.GetGenericArguments()[0] : null;
+            if(source==null)continue;
+            if(index>=0)return RewardIlMismatch(__originalMethod,"source",code);
+            index=i;
+            type=source;
         }
-        if(sites != 1) throw new InvalidOperationException($"Expected one cross-color source, found {sites}");
+        if(type==null)return RewardIlMismatch(__originalMethod,"source",code);
+        code.InsertRange(index+1,new[]{new CodeInstruction(OpCodes.Ldc_I4,(int)rule),
+            new CodeInstruction(OpCodes.Call,filter.MakeGenericMethod(type))});
+        return WidenBranches(code);
+    }
+
+    // If another Harmony ordering has already applied Hora, wrap its verified
+    // producer result instead. No reference to or invocation of Hora is needed.
+    static bool IsHoraSource(CodeInstruction op,MethodInfo m,Type player,Type pools,Type heroes)
+    {
+        if(op.opcode!=OpCodes.Call || !m.IsStatic || m.DeclaringType?.FullName!="Hora.HoraCode.Patches.HoraCardAvailability" ||
+           m.DeclaringType.Assembly.GetName().Name!="Hora")return false;
+        return (m.Name=="GetCharacterCardPools" && m.ReturnType==pools || m.Name=="GetCharactersForCards" && m.ReturnType==heroes) &&
+            m.GetParameters() is [var arg] && arg.ParameterType==player;
     }
 
     static bool StandardCard(CardModel card) =>
@@ -130,8 +157,9 @@ public static partial class ModEntry
     {
         if(pool.GetType().Assembly!=typeof(CardPoolModel).Assembly)return false;
         int common=0,uncommon=0,rare=0;
-        foreach(var card in pool.GetUnlockedCards(player.UnlockState,player.RunState.CardMultiplayerConstraint).DistinctBy(c=>c.Id)){
-            if(!StandardCard(card) || !card.IsAllowedInRun(player.RunState))continue;
+        var run=player.RunState;
+        foreach(var card in pool.GetUnlockedCards(player.UnlockState,run.CardMultiplayerConstraint).DistinctBy(c=>c.Id)){
+            if(!StandardCard(card) || !card.IsAllowedInRun(run))continue;
             switch(card.Rarity){
                 case CardRarity.Common: common++;break;
                 case CardRarity.Uncommon: uncommon++;break;
@@ -141,8 +169,6 @@ public static partial class ModEntry
         }
         return false;
     }
-
-    static Player? CurrentPlayer() => RunManager.Instance.DebugOnlyGetState()?.Players is {Count:1} players ? players[0] : null;
 
     static IEnumerable<CardPoolModel> OtherPools(Player player,SourceRule rule) =>
         player.UnlockState.CharacterCardPools.Distinct()
@@ -156,9 +182,8 @@ public static partial class ModEntry
 
     static IEnumerable<T> VanillaSources<T>(IEnumerable<T> unlocked,SourceRule rule) where T : AbstractModel
     {
-        if(probing || Active() == null) return unlocked;
-        var player=CurrentPlayer();
-        if(player==null)return unlocked;
+        if(probing || !TryGetRunIsolation(out var context))return unlocked;
+        var player=context.Player;
         return unlocked.Distinct().Where(model => model switch {
             CharacterModel character => character.GetType().Assembly==typeof(CharacterModel).Assembly &&
                 Usable(player,character.CardPool,rule),

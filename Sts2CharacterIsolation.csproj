@@ -17,6 +17,7 @@
 
   </ItemGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Sts2CharacterIsolation.json" LogicalName="isolation.manifest" />
     <None Update="Sts2CharacterIsolation.json" CopyToOutputDirectory="Always" />
   </ItemGroup>
 </Project>

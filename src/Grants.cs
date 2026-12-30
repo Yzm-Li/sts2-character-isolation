@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using HarmonyLib;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -12,7 +11,6 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rewards;
-using MegaCrit.Sts2.Core.Runs;
 
 namespace Sts2CharacterIsolation;
 public static partial class ModEntry
@@ -30,30 +28,17 @@ public static partial class ModEntry
         Hook(typeof(CardPileCmd),"AddGeneratedCardsToCombat",nameof(CompleteBatch),pairedPrefix:nameof(BeginGenerated));
         Hook(typeof(CardCmd),"Transform",nameof(Transform),new[]{typeof(IEnumerable<CardTransformation>),typeof(Rng),typeof(CardPreviewStyle)},true);
         Hook(typeof(MegaCrit.Sts2.Core.Hooks.Hook),"ModifyCardBeingAddedToDeck",nameof(ModifiedCard));
+    }
+    static void GuardRewards()
+    {
         Hook(typeof(RewardsSet),"GenerateWithoutOffering",nameof(FinishRewards));
         Hook(typeof(CardReward),"Populate",nameof(TrimCards));
         Hook(typeof(CardSelectCmd),"FromChooseACardScreen",nameof(CardChoices),null,true);
         Hook(typeof(RelicSelectCmd),"FromChooseARelicScreen",nameof(RelicChoices),null,true);
         Hook(typeof(CardSelectCmd),"FromSimpleGridForRewards",nameof(RewardGrid),null,true);
         Hook(typeof(CardSelectCmd),"FromSimpleGrid",nameof(SimpleGrid),null,true);
-    }
-
-    static ActModel? CurrentAct(RunState state) =>
-        (uint)state.CurrentActIndex<(uint)state.Acts.Count ? state.Act : null;
-    static readonly HashSet<(Type,Type,string)> Notices=new();
-    static void Denied(Scope active, AbstractModel item,string path)
-    {
-        if(Notices.Count<1024 && Notices.Add((active.Hero,item.GetType(),path)))
-            Log($"BLOCK {path} role={active.Hero.Name} item={item.Id} owner={Owner(item)}");
-    }
-    static bool Block(AbstractModel? item,string path,Player? target=null)
-    {
-        if(item==null || item.GetType().Assembly==typeof(AbstractModel).Assembly || probing || Active() is not Scope active)return false;
-        var state=RunManager.Instance.DebugOnlyGetState();
-        if(state==null || (target!=null && target!=state.Players[0]))return false;
-        if(Fits(active,item))return false;
-        Denied(active,item,path);
-        return true;
+        Hook(typeof(CardSelectCmd),nameof(CardSelectCmd.FromChooseABundleScreen),nameof(CardBundles),
+            new[]{typeof(Player),typeof(IReadOnlyList<IReadOnlyList<CardModel>>),typeof(bool)},true);
     }
 
     // Obtain<T> casts the result back to T. Return the unowned input without ever
@@ -92,50 +77,95 @@ public static partial class ModEntry
         return !Block(__0,"pile");
     }
 
-    sealed record Batch(CardModel?[] Rejected,PileType Pile);
+    sealed record Batch(CardModel[] Cards,bool[] Rejected,int KeptCount,PileType Pile);
     static void BeginBatch(ref IEnumerable<CardModel> __0,CardPile __1,out Batch? __state)
         =>__state=SplitBatch(ref __0,__1.Type);
     static void BeginGenerated(ref IEnumerable<CardModel> __0,PileType __1,out Batch? __state)
         =>__state=SplitBatch(ref __0,__1);
     static Batch? SplitBatch(ref IEnumerable<CardModel> input,PileType pile)
     {
-        if(probing || Active()==null)return null;
-        var list=input as IReadOnlyList<CardModel> ?? input.ToArray();
+        if(probing || !TryGetRunIsolation(out var context))return null;
+        // A one-shot input is already materialized here; reuse that private snapshot.
+        var original=input is IReadOnlyList<CardModel> ? null : input.ToArray();
+        var list=original ?? (IReadOnlyList<CardModel>)input;
         input=list;
-        CardModel?[]? rejected=null;
-        for(int i=0;i<list.Count;i++){
+        int count=list.Count,keptCount=count;
+        bool[]? rejected=null;
+        for(int i=0;i<count;i++){
             var card=list[i];
             if(pile!=PileType.Deck && card.DeckVersion!=null)continue;
-            if(!Block(card,"card"))continue;
-            (rejected??=new CardModel?[list.Count])[i]=card;
+            if(!BlockInScope(context.Scope,card,"card"))continue;
+            (rejected??=new bool[count])[i]=true;
+            keptCount--;
         }
         if(rejected==null)return null;
-        input=list.Where((_,i)=>rejected[i]==null).ToArray();
-        return new Batch(rejected,pile);
+        original??=list.ToArray(); // host-owned lists can change before the async merge
+        input=CopyAccepted(original,rejected,keptCount);
+        return new Batch(original,rejected,keptCount,pile);
+    }
+    static T[] CopyAccepted<T>(T[] items,bool[] rejected,int keptCount)
+    {
+        if(keptCount==0)return Array.Empty<T>();
+        var accepted=new T[keptCount];
+        for(int i=0,j=0;i<items.Length;i++){
+            if(!rejected[i])accepted[j++]=items[i];
+        }
+        return accepted;
     }
     static void CompleteBatch(Batch? __state,ref Task<IReadOnlyList<CardPileAddResult>> __result)
     {
         if(__state!=null)__result=Merge(__state,__result);
     }
-    static async Task<IReadOnlyList<CardPileAddResult>> Merge(Batch batch,Task<IReadOnlyList<CardPileAddResult>> pending)
+    static Task<IReadOnlyList<CardPileAddResult>> Merge(Batch batch,Task<IReadOnlyList<CardPileAddResult>> pending) =>
+        MergeBatchResults(batch.Cards,batch.Rejected,batch.KeptCount,pending,r=>r.cardAdded,card=>new CardPileAddResult{
+            cardAdded=card,oldPile=card.Pile,targetPile=batch.Pile,success=false
+        });
+
+    static async Task<IReadOnlyList<TResult>> MergeBatchResults<TCard,TResult>(TCard[] cards,bool[] rejected,int keptCount,
+        Task<IReadOnlyList<TResult>> pending,Func<TResult,TCard?> resultCard,Func<TCard,TResult> declined) where TCard:class
     {
         var kept=await pending;
-        var result=new CardPileAddResult[batch.Rejected.Length];
+        var result=new TResult[cards.Length];
+        // The stock API returns results in input order, and may return none (e.g. combat ended).
+        // A complete response may legitimately contain transformed card instances. For a short
+        // response only place a result we can identify; don't shift it onto a different input.
+        bool complete=kept.Count==keptCount;
         for(int i=0,j=0;i<result.Length;i++){
-            if(batch.Rejected[i] is {} card)
-                result[i]=new(){cardAdded=card,oldPile=card.Pile,targetPile=batch.Pile,success=false};
-            else if(j<kept.Count)result[i]=kept[j++];
+            var card=cards[i];
+            if(!rejected[i] && j<kept.Count && resultCard(kept[j]) is {} added &&
+               (complete || ReferenceEquals(added,card))){
+                result[i]=kept[j++];
+            }else{
+                if(!rejected[i] && complete && j<kept.Count)j++;
+                result[i]=declined(card);
+            }
         }
         return result;
     }
+    // Only for private snapshots, never for arrays borrowed from the host.
+    static T[] CompactSnapshot<T>(T[] items,Func<T,bool> allowed)
+    {
+        int kept=0;
+        for(int i=0;i<items.Length;i++){
+            var item=items[i];
+            if(!allowed(item))continue;
+            if(i!=kept)items[kept]=item;
+            kept++;
+        }
+        if(kept!=items.Length)Array.Resize(ref items,kept);
+        return items;
+    }
+
     static void Transform(ref IEnumerable<CardTransformation> __0)
     {
-        if(Active()==null || probing)return;
+        if(probing || !TryGetRunIsolation(out var context))return;
+        var active=context.Scope;
         var keep=new List<CardTransformation>();
         foreach(var change in __0){
-            if(Block(change.Replacement,"transform"))continue;
+            if(BlockInScope(active,change.Replacement,"transform"))continue;
             if(change.ReplacementOptions is not {} options){keep.Add(change);continue;}
-            var allowed=options.Where(m=>!Block(m,"transform-options")).ToArray();
+            // Transform can await the host: never share a mutable input with the pending command.
+            var allowed=CompactSnapshot(options.ToArray(),m=>!BlockInScope(active,m,"transform-options"));
             if(allowed.Length>0)keep.Add(new CardTransformation(change.Original,allowed));
         }
         __0=keep;
@@ -145,53 +175,123 @@ public static partial class ModEntry
         if(__result!=__1 && Block(__result,"modify-deck"))__result=__1;
     }
 
-    static readonly System.Reflection.FieldInfo CardOptions=AccessTools.Field(typeof(CardReward),"_cards");
     static void TrimCards(CardReward __instance)
     {
-        if(CardOptions?.GetValue(__instance) is List<CardCreationResult> cards)
-            cards.RemoveAll(c=>Block(c.Card,"reward-card"));
+        if(!probing && TryGetRunIsolation(out var context))TrimRewardCards(context.Scope,__instance);
+    }
+    static void TrimRewardCards(Scope active,CardReward reward)
+    {
+        if(GameAccessors.Options(reward) is not {} cards)return;
+        int kept=0;
+        for(int i=0;i<cards.Count;i++){
+            var option=cards[i];
+            if(BlockInScope(active,option.Card,"reward-card"))continue;
+            if(kept!=i)cards[kept]=option;
+            kept++;
+        }
+        if(kept!=cards.Count)cards.RemoveRange(kept,cards.Count-kept);
     }
     static void FinishRewards(RewardsSet __instance,ref Task __result)
     {
-        if(!probing && Active()!=null)__result=CleanRewards(__instance,__result);
+        if(!probing && TryGetRunIsolation(out var context) && ReferenceEquals(__instance.Player,context.Player))
+            __result=CleanRewards(__instance,__result,context);
     }
-    static async Task CleanRewards(RewardsSet set,Task pending)
+    static async Task CleanRewards(RewardsSet set,Task pending,RunIsolation started)
     {
         await pending;
-        if(Active()==null)return;
+        if(probing || !TryGetRunIsolation(out var current) || !ReferenceEquals(started.State,current.State) ||
+           !ReferenceEquals(started.Player,current.Player) || started.Scope.Hero!=current.Scope.Hero ||
+           !StringComparer.OrdinalIgnoreCase.Equals(started.Scope.Mod,current.Scope.Mod))return;
         // Run after asynchronous ModifyRewards handlers but before the offer UI.
+        // Use the freshly resolved scope once for the entire reward set, including card options.
+        var active=current.Scope;
         set.Rewards.RemoveAll(reward=>{
-            if(reward is CardReward cards){TrimCards(cards);return !cards.IsPopulated;}
-            return reward is RelicReward relic && Block(relic.Relic,"reward-relic") ||
-                reward is PotionReward potion && Block(potion.Potion,"reward-potion");
+            if(reward is CardReward cards){TrimRewardCards(active,cards);return !cards.IsPopulated;}
+            return reward is RelicReward relic && BlockInScope(active,relic.Relic,"reward-relic") ||
+                reward is PotionReward potion && BlockInScope(active,potion.Potion,"reward-potion");
         });
     }
-    static bool CardChoices(ref IReadOnlyList<CardModel> __1,ref Task<CardModel?> __result)
+
+    // Check each option once. If nothing is denied keep the original list and avoid a copy.
+    static List<T>? RejectOptions<T,TState>(IReadOnlyList<T> options,TState state,Func<TState,T,bool> denied)
     {
-        if(!__1.Any(c=>Block(c,"choice-card")))return true;
-        __1=__1.Where(c=>!Block(c,"choice-card")).ToArray();
-        if(__1.Count>0)return true;
+        List<T>? kept=null;
+        int count=options.Count;
+        for(int i=0;i<count;i++){
+            var item=options[i];
+            if(!denied(state,item)){kept?.Add(item);continue;}
+            if(kept!=null)continue;
+            kept=new List<T>(count-1);
+            for(int j=0;j<i;j++)kept.Add(options[j]);
+        }
+        return kept;
+    }
+    static bool TargetScope(Player target,out Scope scope)
+    {
+        scope=default;
+        if(probing || !TryGetRunIsolation(out var current) || !ReferenceEquals(target,current.Player))return false;
+        scope=current.Scope;
+        return true;
+    }
+    static bool CardChoices(ref IReadOnlyList<CardModel> __1,Player __2,ref Task<CardModel?> __result)
+    {
+        if(!TargetScope(__2,out var active) ||
+           RejectOptions(__1,active,static (scope,c)=>BlockInScope(scope,c,"choice-card")) is not {} kept)return true;
+        __1=kept;
+        if(kept.Count>0)return true;
         __result=Task.FromResult<CardModel?>(null);return false;
     }
-    static bool RelicChoices(ref IReadOnlyList<RelicModel> __1,ref Task<RelicModel?> __result)
+    static bool RelicChoices(Player __0,ref IReadOnlyList<RelicModel> __1,ref Task<RelicModel?> __result)
     {
-        if(!__1.Any(r=>Block(r,"choice-relic")))return true;
-        __1=__1.Where(r=>!Block(r,"choice-relic")).ToArray();
-        if(__1.Count>0)return true;
+        if(!TargetScope(__0,out var active) ||
+           RejectOptions(__1,active,static (scope,r)=>BlockInScope(scope,r,"choice-relic")) is not {} kept)return true;
+        __1=kept;
+        if(kept.Count>0)return true;
         __result=Task.FromResult<RelicModel?>(null);return false;
     }
-    static bool RewardGrid(ref List<CardCreationResult> __1,ref Task<IEnumerable<CardModel>> __result)
+    static class SelectionResults
     {
-        if(!__1.Any(c=>Block(c.Card,"grid-reward")))return true;
-        __1=__1.Where(c=>!Block(c.Card,"grid-reward")).ToList();
-        if(__1.Count>0)return true;
-        __result=Task.FromResult(Enumerable.Empty<CardModel>());return false;
+        internal static readonly Task<IEnumerable<CardModel>> Empty=Task.FromResult(Enumerable.Empty<CardModel>());
     }
-    static bool SimpleGrid(ref IReadOnlyList<CardModel> __1,ref Task<IEnumerable<CardModel>> __result)
+
+    static bool CardBundles(Player __0,ref IReadOnlyList<IReadOnlyList<CardModel>> __1,ref Task<IEnumerable<CardModel>> __result)
     {
-        if(!__1.Any(c=>Block(c,"grid")))return true;
-        __1=__1.Where(c=>!Block(c,"grid")).ToArray();
+        if(!TargetScope(__0,out var active))return true;
+        // A bundle is a single option and has a single choice index. Do not edit
+        // its cards in place. Keep the identity/order of each surviving option.
+        var kept=RejectOptions(__1,active,static (scope,bundle)=>RejectBundle(bundle,scope,
+            static (owner,card)=>BlockInScope(owner,card,"choice-bundle")));
+        if(kept!=null)__1=kept;
         if(__1.Count>0)return true;
-        __result=Task.FromResult(Enumerable.Empty<CardModel>());return false;
+        // The host reports a softlock for zero options. An unavailable choice
+        // returns an empty result without opening the screen or reserving a choice.
+        __result=SelectionResults.Empty;return false;
+    }
+    static bool RejectBundle<T,TState>(IReadOnlyList<T> bundle,TState state,Func<TState,T,bool> denied)
+    {
+        if(bundle.Count==0)return true;
+        for(int i=0;i<bundle.Count;i++)if(denied(state,bundle[i]))return true;
+        return false;
+    }
+    static bool RewardGrid(ref List<CardCreationResult> __1,Player __2,ref Task<IEnumerable<CardModel>> __result)
+    {
+        if(!TargetScope(__2,out var active))return true;
+        // All three Sea Glass rolls may be exhausted before reaching this selector.
+        // Empty input and a fully rejected grid both mean there is no choice to offer.
+        if(__1.Count!=0){
+            var kept=RejectOptions(__1,active,static (scope,c)=>BlockInScope(scope,c.Card,"grid-reward"));
+            if(kept==null)return true;
+            __1=kept;
+            if(kept.Count>0)return true;
+        }
+        __result=SelectionResults.Empty;return false;
+    }
+    static bool SimpleGrid(ref IReadOnlyList<CardModel> __1,Player __2,ref Task<IEnumerable<CardModel>> __result)
+    {
+        if(!TargetScope(__2,out var active) ||
+           RejectOptions(__1,active,static (scope,c)=>BlockInScope(scope,c,"grid")) is not {} kept)return true;
+        __1=kept;
+        if(kept.Count>0)return true;
+        __result=SelectionResults.Empty;return false;
     }
 }

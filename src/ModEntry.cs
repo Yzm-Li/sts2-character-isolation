@@ -9,7 +9,6 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Unlocks;
 using MegaCrit.Sts2.Core.Entities.Players;
-using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Factories;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
@@ -25,7 +24,6 @@ public static partial class ModEntry
     static readonly HashSet<MethodInfo> Installed = new();
     static readonly HashSet<(string,Type)> Seen = new();
     static bool tested;
-    static void Log(string message) => GD.Print("[Sts2CharacterIsolation] " + message);
     static void Hook(Type type,string method,string handler,Type[]? args=null,bool prefix=false,string? pairedPrefix=null)
     {
         try {
@@ -58,7 +56,25 @@ public static partial class ModEntry
             if(AccessTools.DeclaredMethod(t,method,args) != null) Hook(t,method,handler,args);
         }
     }
+    static void RegisterGroup(string name,Action register)
+    {
+        var before=Installed.Count;
+        long started=Diagnostics ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        register();
+        if(Diagnostics)Log($"DEBUG {name} regularHooks={Installed.Count-before} elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F2}");
+    }
     public static void Initialize()
+    {
+        GameAccessors.Validate();
+        RegisterGroup("lifecycle",GuardLifecycle);
+        RegisterGroup("cross-color",HookCrossColor);
+        RegisterGroup("model-pools",GuardPools);
+        RegisterGroup("grants",GuardGifts);
+        RegisterGroup("rewards",GuardRewards);
+        RegisterGroup("rooms",GuardRooms);
+        Log($"v{BuildVersion} active solo hooks={Installed.Count}");
+    }
+    static void GuardLifecycle()
     {
         Hook(typeof(NCharacterSelectScreen),"InitializeSingleplayer",nameof(Audit));
         Hook(typeof(NCharacterSelectScreen),"SelectCharacter",nameof(Audit));
@@ -66,7 +82,10 @@ public static partial class ModEntry
 
         Hook(typeof(MegaCrit.Sts2.Core.Nodes.NGame),"StartNewSingleplayerRun",nameof(SoloActs),null,true);
 
-        HookCrossColor();
+        Hook(typeof(RunManager),nameof(RunManager.CleanUp),nameof(ForgetRun),new[]{typeof(bool)},true);
+    }
+    static void GuardPools()
+    {
         // 卡牌
         Hook(typeof(CardPoolModel),"GetUnlockedCards",nameof(Cards));
         Hook(typeof(CardFactory),"FilterForRun",nameof(Cards));
@@ -100,10 +119,6 @@ public static partial class ModEntry
         HookVirtual<ActModel>(gameTypes,"GetUnlockedAncients",nameof(Ancients),new[]{typeof(UnlockState)});
         Hook(typeof(ModelDb),"get_AllSharedAncients",nameof(Ancients));
         Hook(typeof(UnlockState),"get_SharedAncients",nameof(Ancients));
-
-        GuardGifts();
-        GuardRooms();
-        Log($"v0.3.4 active solo hooks={Installed.Count}");
     }
     static bool indexed;
     static void Index()
@@ -132,29 +147,51 @@ public static partial class ModEntry
         internal static readonly HashSet<string> Owners = new(StringComparer.OrdinalIgnoreCase);
     }
     static HashSet<string> CharacterOwners => Roster.Owners;
+    static string? RequiredOwner(string source) => source!="Vanilla" && CharacterOwners.Contains(source) ? source : null;
     public static bool IsAllowed(string active,string source) =>
-        source=="Vanilla" || !Roster.Owners.Contains(source) ||
-        StringComparer.OrdinalIgnoreCase.Equals(active,source);
+        RequiredOwner(source) is not {} required || StringComparer.OrdinalIgnoreCase.Equals(active,required);
 
-    static Scope? Active()
+    // The game caches derived enumerables (notably ActModel's encounter pools).
+    // Store the resolver, never the hero from the getter that constructed the query.
+    static IEnumerable<T> DeferredPool<T,TContext>(IEnumerable<T> source,Func<TContext?> resolve,
+        Func<TContext,T,bool> allowed) where TContext:struct => source switch {
+        T[] array=>DeferredArray(array,resolve,allowed),
+        // A derived List can supply its own IEnumerable<T>. Preserve that custom enumerator.
+        List<T> list when source.GetType()==typeof(List<T>)=>DeferredList(list,resolve,allowed),
+        _=>DeferredSequence(source,resolve,allowed)
+    };
+    static IEnumerable<T> DeferredArray<T,TContext>(T[] source,Func<TContext?> resolve,
+        Func<TContext,T,bool> allowed) where TContext:struct
     {
-        if(probing) return probeScope;
-        var manager=RunManager.Instance;
-        if(manager?.NetService?.Type!=NetGameType.Singleplayer ||
-           manager.DebugOnlyGetState()?.Players is not {Count:1} players) return null;
-        if(!indexed) Index();
-        return For(players[0].Character);
+        if(resolve() is {} scope){
+            foreach(var item in source)if(allowed(scope,item))yield return item;
+        }else foreach(var item in source)yield return item;
     }
-    static IEnumerable<T> Filter<T>(IEnumerable<T> pool,Scope active) where T:AbstractModel =>
-        pool.Where(x=>Fits(active,x));
+    static IEnumerable<T> DeferredList<T,TContext>(List<T> source,Func<TContext?> resolve,
+        Func<TContext,T,bool> allowed) where TContext:struct
+    {
+        // Use the version-checked List<T>.Enumerator, not an index loop on a mutable list.
+        var current=resolve();
+        foreach(var item in source)
+            if(current is not {} scope || allowed(scope,item))yield return item;
+    }
+    static IEnumerable<T> DeferredSequence<T,TContext>(IEnumerable<T> source,Func<TContext?> resolve,
+        Func<TContext,T,bool> allowed) where TContext:struct
+    {
+        var current=resolve();
+        foreach(var item in source)
+            if(current is not {} scope || allowed(scope,item))yield return item;
+    }
     static void Apply<T>(ref IEnumerable<T> pool) where T:AbstractModel
     {
-        if(pool!=null && Active() is Scope active){
-            if(probing){probeHits++; pool=Filter(pool,active);return;}
-            var tag=(active.Hero.FullName ?? active.Mod,typeof(T));
-            if(Seen.Add(tag)) Log($"live {active.Mod}/{active.Hero.Name} {typeof(T).Name}");
-            pool=Filter(pool,active);
-        }
+        if(pool==null)return;
+        if(probing || Diagnostics){
+            if(Active() is not Scope active)return;
+            if(probing)probeHits++;
+            else if(Seen.Add((active.Hero.FullName ?? active.Mod,typeof(T))))
+                Log($"live {active.Mod}/{active.Hero.Name} {typeof(T).Name}");
+        }else if(!TryGetSoloRun(out _,out _,out _))return;
+        pool=DeferredPool<T,Scope>(pool,Active,static (scope,item)=>Fits(scope,item));
     }
     static IEnumerable<CardModel> Cards(IEnumerable<CardModel> result){Apply(ref result);return result;}
     static IEnumerable<RelicModel> Relics(IEnumerable<RelicModel> result){Apply(ref result);return result;}
@@ -164,16 +201,25 @@ public static partial class ModEntry
     static IEnumerable<AncientEventModel> Ancients(IEnumerable<AncientEventModel> result){Apply(ref result);return result;}
     static bool SharedRelics(ref IEnumerable<RelicModel> __0)
     {
-        if(__0!=null && Active() is Scope active) __0=Filter(__0,active).ToArray();
+        if(__0!=null && Active() is Scope active) __0=__0.Where(item=>Fits(active,item)).ToArray();
         return true;
     }
-    static void Allowed(AbstractModel __instance,ref bool __result){
-        if(!__result || Active() is not Scope active)return;
-        __result=Fits(active,__instance);
+    static void Allowed(AbstractModel __instance,ref bool __result)
+    {
+        if(!__result)return;
+        if(probing){
+            if(probeScope is Scope scope)__result=Fits(scope,__instance);
+            return;
+        }
+        var checkColors=__instance is MegaCrit.Sts2.Core.Models.Events.ColorfulPhilosophers;
+        // Ordinary vanilla ownership is unconditionally accepted by Fits. This does not
+        // skip host eligibility (it already returned true) or the Philosopher quota.
+        if(!checkColors && __instance.GetType().Assembly==typeof(AbstractModel).Assembly)return;
+        if(!TryGetRunIsolation(out var context))return;
+        __result=Fits(context.Scope,__instance);
         // Colorful Philosophers must not remain selectable when every other
         // source would produce an incomplete common/uncommon/rare set.
-        if(__result && !probing && __instance is MegaCrit.Sts2.Core.Models.Events.ColorfulPhilosophers &&
-           CurrentPlayer() is {} player)
-            __result=OtherPools(player,SourceRule.ThreePerRarity).Any();
+        if(__result && checkColors)
+            __result=OtherPools(context.Player,SourceRule.ThreePerRarity).Any();
     }
 }
